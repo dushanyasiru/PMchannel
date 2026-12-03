@@ -1,0 +1,1258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PM Dashboard</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- No-build React (same approach as the LMS), JSX compiled in the browser by Babel.
+       Libraries are bundled in /js/vendor so the app works on servers without internet access.
+       (react 18.3.1, react-dom 18.3.1, @babel/standalone 7.26.4) -->
+  <script src="js/vendor/react.production.min.js"></script>
+  <script src="js/vendor/react-dom.production.min.js"></script>
+  <script src="js/vendor/babel.min.js"></script>
+
+  <script type="text/babel">
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+// ============================================================
+//  Helpers
+// ============================================================
+
+const AUTH_KEY = 'dc_auth';
+const TAB_KEY = 'dc_tab';
+
+function loadSession(key) {
+  try { return JSON.parse(sessionStorage.getItem(key)); } catch (e) { return null; }
+}
+function saveSession(key, value) {
+  try {
+    if (value == null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify(value));
+  } catch (e) { /* storage blocked - app still works for this page load */ }
+}
+
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+async function api(path, { method = 'GET', body, token } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 204) return null;
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* empty or non-JSON body */ }
+  if (!res.ok) throw new ApiError(res.status, (data && data.message) || 'Request failed (' + res.status + ')');
+  return data;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = (n) => String(n).padStart(2, '0');
+const isoOf = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const todayIso = () => isoOf(new Date());
+
+function addDays(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return isoOf(new Date(y, m - 1, d + n));
+}
+function daysFrom(fromIso, toIso) {
+  const [a, b] = [fromIso, toIso].map((s) => { const [y, m, d] = s.split('-').map(Number); return Date.UTC(y, m - 1, d); });
+  return Math.round((b - a) / 86400000);
+}
+function fmtDate(iso) {
+  if (!iso) return '—';
+  const [y, m, d] = iso.slice(0, 10).split('-');
+  return d + '-' + MONTHS[Number(m) - 1] + '-' + y;
+}
+function fmtDateTime(s) {
+  if (!s) return '—';
+  return fmtDate(s) + (s.length > 10 ? ' ' + s.slice(11, 16) : '');
+}
+function relDay(iso) {
+  const n = daysFrom(todayIso(), iso);
+  if (n === 0) return 'Today';
+  if (n === 1) return 'Tomorrow';
+  if (n === -1) return 'Yesterday';
+  return n > 1 ? 'in ' + n + ' days' : -n + ' days ago';
+}
+
+const PRIORITY_RANK = { Critical: 0, High: 1, Medium: 2, Low: 3 };
+const STATUS_RANK = { Pending: 0, Ongoing: 1, Completed: 2 };
+const isOverdue = (p) => !!p.targetDate && p.status !== 'Completed' && p.targetDate < todayIso();
+const sameName = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
+
+function byUrgency(a, b) {
+  return (STATUS_RANK[a.status] - STATUS_RANK[b.status])
+    || (PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority])
+    || (a.targetDate || '9999').localeCompare(b.targetDate || '9999');
+}
+
+function countStatuses(list) {
+  const c = { total: list.length, Ongoing: 0, Pending: 0, Completed: 0 };
+  list.forEach((p) => { c[p.status] = (c[p.status] || 0) + 1; });
+  return c;
+}
+
+/** Whole-number percentages that add up to 100 (largest remainder). */
+function percentages(values) {
+  const total = values.reduce((s, v) => s + v, 0);
+  if (!total) return values.map(() => 0);
+  const raw = values.map((v) => (v / total) * 100);
+  const out = raw.map(Math.floor);
+  let left = 100 - out.reduce((s, v) => s + v, 0);
+  raw.map((v, i) => [v - Math.floor(v), i]).sort((a, b) => b[0] - a[0]).forEach(([, i]) => {
+    if (left > 0 && values[i] > 0) { out[i]++; left--; }
+  });
+  return out;
+}
+
+// ============================================================
+//  Small UI pieces
+// ============================================================
+
+const StatusPill = ({ status }) => <span className={'pill st-' + status}>{status}</span>;
+const PriorityPill = ({ priority }) => <span className={'pill pr-' + priority}>{priority}</span>;
+const OverduePill = () => <span className="pill overdue plain">Overdue</span>;
+
+function Modal({ onClose, children, wide }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal" role="dialog" aria-modal="true" style={wide ? { maxWidth: 820 } : null}>{children}</div>
+    </div>
+  );
+}
+
+// ============================================================
+//  Login
+// ============================================================
+
+function Login({ onLogin }) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      onLogin(await api('api/auth/login', { method: 'POST', body: { username, password } }));
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="login-wrap">
+      <form className="login-card" onSubmit={submit} autoComplete="off">
+        <div className="brand"><span className="brand-mark">PM</span>PM Dashboard</div>
+        <p>IT Systems · sign in to view the team's projects.</p>
+        <label className="field">Username
+          <input value={username} onChange={(e) => setUsername(e.target.value)} autoFocus autoComplete="off" required />
+        </label>
+        <label className="field">Password
+          <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="off" required />
+        </label>
+        {error && <p className="error-text">{error}</p>}
+        <button className="btn primary" type="submit" disabled={busy} style={{ justifyContent: 'center' }}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ============================================================
+//  Dashboard
+// ============================================================
+
+function Dashboard({ projects, activities, systems, canEditActivity, onOpenProject, onOpenSystem, onNewPmo, onEditActivity }) {
+  const counts = countStatuses(projects);
+  const [days, setDays] = useState(14);
+  const today = todayIso();
+
+  const attention = useMemo(() => projects
+    .filter((p) => p.status === 'Pending' || isOverdue(p))
+    .sort((a, b) => (PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority])
+      || (a.targetDate || '9999').localeCompare(b.targetDate || '9999')), [projects]);
+
+  const [sysFilter, setSysFilter] = useState('');
+  const [pmoDays, setPmoDays] = useState(14);
+
+  const inWindow = (list, n) => {
+    const until = addDays(today, n);
+    return list.filter((a) => a.date >= today && a.date <= until).sort((a, b) => a.date.localeCompare(b.date));
+  };
+  const projectActs = useMemo(() => activities.filter((a) => !a.pmo), [activities]);
+  const windowActs = useMemo(() => inWindow(projectActs, days), [projectActs, days, today]);
+  const upcoming = sysFilter ? windowActs.filter((a) => a.system === sysFilter) : windowActs;
+  const pmoUpcoming = useMemo(() => inWindow(activities.filter((a) => a.pmo), pmoDays), [activities, pmoDays, today]);
+  // a removed system must not leave a dead filter behind
+  useEffect(() => { if (sysFilter && !systems.includes(sysFilter)) setSysFilter(''); }, [systems, sysFilter]);
+
+  const bySystem = systems.map((s) => ({ system: s, ...countStatuses(projects.filter((p) => p.system === s)) }));
+  const donePct = counts.total ? Math.round((counts.Completed / counts.total) * 100) : 0;
+  const projectNamed = (name) => projects.find((p) => sameName(p.name, name));
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>PM Dashboard</h1>
+          <p>Overview of all IT Systems projects · {fmtDate(today)}</p>
+        </div>
+      </div>
+
+      <section className="kpis">
+        <div className="kpi" style={{ '--kpi-color': 'var(--accent)' }}>
+          <span className="label">Total Projects</span><span className="value">{counts.total}</span>
+          <span className="hint">across {systems.length} systems</span>
+        </div>
+        <div className="kpi" style={{ '--kpi-color': 'var(--st-ongoing)' }}>
+          <span className="label">Ongoing</span><span className="value">{counts.Ongoing}</span>
+          <span className="hint">in progress</span>
+        </div>
+        <div className="kpi" style={{ '--kpi-color': 'var(--st-pending)' }}>
+          <span className="label">Pending</span><span className="value">{counts.Pending}</span>
+          <span className="hint">blocked / waiting</span>
+        </div>
+        <div className="kpi" style={{ '--kpi-color': 'var(--st-completed)' }}>
+          <span className="label">Completed</span><span className="value">{counts.Completed}</span>
+          <span className="hint">{donePct}% of all projects</span>
+        </div>
+      </section>
+
+      <div className="dash-grid">
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Projects Requiring Attention<span className="sub">pending or past target date</span></h2>
+            <span className="muted">{attention.length}</span>
+          </div>
+          <div className="panel-body table-wrap">
+            {attention.length === 0 ? <div className="empty">Nothing needs attention right now.</div> : (
+              <table>
+                <thead><tr><th>System</th><th>Project</th><th>Priority</th><th>Status</th><th>Reason</th></tr></thead>
+                <tbody>
+                  {attention.map((p) => (
+                    <tr key={p.id} className="clickable" onClick={() => onOpenProject(p.id)}>
+                      <td className="nowrap">{p.system}</td>
+                      <td><strong>{p.name}</strong></td>
+                      <td><PriorityPill priority={p.priority} /></td>
+                      <td><div className="row" style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                        <StatusPill status={p.status} />{isOverdue(p) && <OverduePill />}
+                      </div></td>
+                      <td>
+                        {p.status === 'Pending' && <div>{p.pendingReason || '—'}</div>}
+                        {isOverdue(p) && <div className="muted">Target was {fmtDate(p.targetDate)}</div>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-head"><h2>Completion</h2></div>
+          <div className="panel-body"><CompletionChart counts={counts} /></div>
+        </section>
+      </div>
+
+      <div className="dash-grid even">
+        <section className="panel">
+          <div className="panel-head"><h2>System-wise Status<span className="sub">click a row to see its projects</span></h2></div>
+          <div className="panel-body table-wrap">
+            <table>
+              <thead><tr><th>System</th><th className="num">Total</th><th className="num">Ongoing</th><th className="num">Pending</th><th className="num">Completed</th></tr></thead>
+              <tbody>
+                {bySystem.map((r) => (
+                  <tr key={r.system} className="clickable" onClick={() => onOpenSystem(r.system)}>
+                    <td>{r.system}</td>
+                    <td className="num"><strong>{r.total}</strong></td>
+                    <td className="num">{r.Ongoing}</td>
+                    <td className="num">{r.Pending}</td>
+                    <td className="num">{r.Completed}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr><td>Total</td><td className="num">{counts.total}</td><td className="num">{counts.Ongoing}</td><td className="num">{counts.Pending}</td><td className="num">{counts.Completed}</td></tr>
+              </tfoot>
+            </table>
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Upcoming Activities<span className="sub">next {days} days</span></h2>
+            <div className="seg-toggle" role="group" aria-label="Time window">
+              {[7, 14].map((d) => <button key={d} className={days === d ? 'on' : ''} onClick={() => setDays(d)}>{d} days</button>)}
+            </div>
+          </div>
+          <div className="sys-chips" role="group" aria-label="Filter by system">
+            <button className={'chip' + (sysFilter === '' ? ' on' : '')} onClick={() => setSysFilter('')}>
+              All<span className="n">{windowActs.length}</span>
+            </button>
+            {systems.map((s) => (
+              <button key={s} className={'chip' + (sysFilter === s ? ' on' : '')} onClick={() => setSysFilter(sysFilter === s ? '' : s)}>
+                {s}<span className="n">{windowActs.filter((a) => a.system === s).length}</span>
+              </button>
+            ))}
+          </div>
+          <div className="panel-body table-wrap">
+            {upcoming.length === 0 ? <div className="empty">No{sysFilter ? ' ' + sysFilter : ''} activities in the next {days} days.</div> : (
+              <table>
+                <thead><tr><th>Date</th><th>System</th><th>Activity</th></tr></thead>
+                <tbody>
+                  {upcoming.map((a) => {
+                    const linked = projectNamed(a.project);
+                    return (
+                      <tr key={a.id} className={linked ? 'clickable' : ''} onClick={linked ? () => onOpenProject(linked.id) : undefined}>
+                        <td className="nowrap"><strong>{fmtDate(a.date)}</strong><div className="muted">{relDay(a.date)}</div></td>
+                        <td className="nowrap">{a.system}</td>
+                        <td>{a.title}{a.project && !sameName(a.project, a.title) && <div className="muted">{a.project}</div>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      </div>
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <h2>PMO Activities<span className="sub">next {pmoDays} days</span></h2>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            <div className="seg-toggle" role="group" aria-label="PMO time window">
+              {[7, 14].map((d) => <button key={d} className={pmoDays === d ? 'on' : ''} onClick={() => setPmoDays(d)}>{d} days</button>)}
+            </div>
+            <button className="btn small primary" onClick={onNewPmo}>+ Add PMO activity</button>
+          </div>
+        </div>
+        <div className="panel-body table-wrap">
+          {pmoUpcoming.length === 0 ? <div className="empty">No PMO activities in the next {pmoDays} days.</div> : (
+            <table>
+              <thead><tr><th>Date</th><th>Activity</th><th>Notes</th><th /></tr></thead>
+              <tbody>
+                {pmoUpcoming.map((a) => (
+                  <tr key={a.id}>
+                    <td className="nowrap"><strong>{fmtDate(a.date)}</strong><div className="muted">{relDay(a.date)}</div></td>
+                    <td>{a.title}</td>
+                    <td>{a.notes || <span className="muted">—</span>}</td>
+                    <td className="nowrap">{canEditActivity(a) && <button className="btn small" onClick={() => onEditActivity(a)}>Edit</button>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+function CompletionChart({ counts }) {
+  const data = [
+    { key: 'Completed', color: 'var(--st-completed)', n: counts.Completed || 0 },
+    { key: 'Ongoing', color: 'var(--st-ongoing)', n: counts.Ongoing || 0 },
+    { key: 'Pending', color: 'var(--st-pending)', n: counts.Pending || 0 },
+  ];
+  const pcts = percentages(data.map((d) => d.n));
+  const total = counts.total;
+  const [hover, setHover] = useState(null); // { key, x, y }
+  const boxRef = useRef(null);
+
+  const size = 190, r = 72, width = 26, C = 2 * Math.PI * r;
+  const nonZero = data.filter((d) => d.n > 0).length;
+  const gap = nonZero > 1 ? 2 : 0;
+  let offset = 0;
+  const segs = data.map((d, i) => {
+    const len = total ? (d.n / total) * C : 0;
+    const seg = { ...d, pct: pcts[i], dash: Math.max(len - gap, 0), offset };
+    offset += len;
+    return seg;
+  });
+
+  function move(e, key) {
+    const box = boxRef.current.getBoundingClientRect();
+    setHover({ key, x: e.clientX - box.left, y: e.clientY - box.top });
+  }
+  const hovered = hover && segs.find((s) => s.key === hover.key);
+
+  return (
+    <div ref={boxRef} className={'chart' + (hover ? ' hovering' : '')}>
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img"
+           aria-label={segs.map((s) => `${s.key} ${s.pct}%`).join(', ')}>
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--border)" strokeWidth={width} />
+        <g transform={`rotate(-90 ${size / 2} ${size / 2})`}>
+          {segs.filter((s) => s.n > 0).map((s) => (
+            <circle key={s.key} className={'seg' + (hover && hover.key === s.key ? ' on' : '')}
+                    cx={size / 2} cy={size / 2} r={r} fill="none" stroke={s.color} strokeWidth={width}
+                    strokeDasharray={`${s.dash} ${C}`} strokeDashoffset={-s.offset} pointerEvents="stroke"
+                    onMouseMove={(e) => move(e, s.key)} onMouseLeave={() => setHover(null)} />
+          ))}
+        </g>
+        <text x="50%" y="48%" textAnchor="middle" className="chart-center-value">{total ? pcts[0] + '%' : '—'}</text>
+        <text x="50%" y="60%" textAnchor="middle" className="chart-center-label">{total ? 'completed' : 'no projects'}</text>
+      </svg>
+      <div className="legend">
+        {segs.map((s) => (
+          <div key={s.key} className="legend-row">
+            <span className="sw" style={{ background: s.color }} />
+            <span>{s.key}</span>
+            <span className="count">{s.n}</span>
+            <span className="pct">{s.pct}%</span>
+          </div>
+        ))}
+      </div>
+      {hovered && (
+        <div className="tooltip" style={{ left: hover.x, top: hover.y }}>
+          <strong>{hovered.key}</strong> · {hovered.n} project{hovered.n === 1 ? '' : 's'} · {hovered.pct}%
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+//  Projects board
+// ============================================================
+
+function ProjectsBoard({ projects, meta, filters, setFilters, isSuper, me, nameOf, directory, onOpen, onNew, onManageSystems }) {
+  const set = (k) => (e) => setFilters({ ...filters, [k]: e.target.value });
+  const active = filters.q || filters.system || filters.status || filters.priority || filters.owner;
+  const q = filters.q.trim().toLowerCase();
+
+  const visible = projects.filter((p) =>
+    (!filters.system || p.system === filters.system) &&
+    (!filters.status || p.status === filters.status) &&
+    (!filters.priority || p.priority === filters.priority) &&
+    (!filters.owner || p.owner === (filters.owner === '@me' ? me : filters.owner)) &&
+    (!q || [p.name, p.about, p.nextAction, p.pendingReason, p.remarks, p.lastUpdate]
+      .some((t) => (t || '').toLowerCase().includes(q))));
+
+  const systems = filters.system ? [filters.system] : meta.systems;
+  const sections = systems
+    .map((s) => ({ system: s, items: visible.filter((p) => p.system === s).sort(byUrgency) }))
+    .filter((s) => !active || s.items.length > 0);
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Projects</h1>
+          <p>{visible.length} of {projects.length} projects, grouped by system</p>
+        </div>
+        <div style={{ display: 'flex', gap: 10 }}>
+          {isSuper && <button className="btn" onClick={onManageSystems}>Manage systems</button>}
+          <button className="btn primary" onClick={onNew}>+ New project</button>
+        </div>
+      </div>
+
+      <div className="panel" style={{ padding: 12, display: 'grid', gap: 10 }}>
+        <div className="filters">
+          <input className="search" type="search" placeholder="Search projects…" value={filters.q} onChange={set('q')} />
+          <select value={filters.system} onChange={set('system')} aria-label="System">
+            <option value="">All systems</option>
+            {meta.systems.map((s) => <option key={s}>{s}</option>)}
+          </select>
+          <select value={filters.status} onChange={set('status')} aria-label="Status">
+            <option value="">All statuses</option>
+            {meta.statuses.map((s) => <option key={s}>{s}</option>)}
+          </select>
+          <select value={filters.priority} onChange={set('priority')} aria-label="Priority">
+            <option value="">All priorities</option>
+            {meta.priorities.map((s) => <option key={s}>{s}</option>)}
+          </select>
+          <select value={filters.owner} onChange={set('owner')} aria-label="Owner">
+            <option value="">All PMs</option>
+            <option value="@me">My projects</option>
+            {directory.filter((d) => d.username !== me).map((d) => <option key={d.username} value={d.username}>{d.name}</option>)}
+          </select>
+          <button className="btn ghost" disabled={!active} onClick={() => setFilters(NO_FILTERS)}>Clear</button>
+        </div>
+        <div className="legend-inline">Priority: {meta.priorities.map((p) => <PriorityPill key={p} priority={p} />)}</div>
+      </div>
+
+      {sections.length === 0 && <div className="panel"><div className="panel-body empty" style={{ paddingTop: 16 }}>No projects match these filters.</div></div>}
+
+      {sections.map((s) => {
+        const c = countStatuses(s.items);
+        return (
+          <section key={s.system} className="system-section">
+            <div className="system-head">
+              <h2>{s.system}</h2>
+              <span className="counts">
+                {c.total} project{c.total === 1 ? '' : 's'}
+                {c.total > 0 && ` · ${c.Ongoing} ongoing · ${c.Pending} pending · ${c.Completed} completed`}
+              </span>
+            </div>
+            {s.items.length === 0 ? <div className="empty">No projects yet.</div> : (
+              <div className="cards">
+                {s.items.map((p) => <ProjectCard key={p.id} p={p} mine={p.owner === me} ownerName={nameOf(p.owner)} onOpen={() => onOpen(p.id)} />)}
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+function ProjectCard({ p, mine, ownerName, onOpen }) {
+  const overdue = isOverdue(p);
+  return (
+    <button className={'card pr-' + p.priority + (p.status === 'Completed' ? ' done' : '')} onClick={onOpen}>
+      <div className="row">
+        <PriorityPill priority={p.priority} />
+        <StatusPill status={p.status} />
+        {overdue && <OverduePill />}
+      </div>
+      <h3>{p.name}</h3>
+      <div className="owner-line">{mine ? <span className="pill mine">My project</span> : <span className="muted">PM: {ownerName || 'Unassigned'}</span>}</div>
+      {p.about && <div className="about">{p.about}</div>}
+      {p.status === 'Pending' && p.pendingReason && <div className="reason">Pending: {p.pendingReason}</div>}
+      <div className="meta">
+        <span>Target: <strong style={overdue ? { color: 'var(--overdue)' } : null}>{fmtDate(p.targetDate)}</strong></span>
+        {p.nextAction && p.status !== 'Completed' && <span title={p.nextAction}>Next: {p.nextAction.length > 34 ? p.nextAction.slice(0, 32) + '…' : p.nextAction}</span>}
+      </div>
+    </button>
+  );
+}
+
+// ============================================================
+//  Activities
+// ============================================================
+
+function ActivitiesView({ activities, projects, canEditActivity, onEdit, onNew, onNewPmo, onOpenProject }) {
+  const [scope, setScope] = useState('upcoming');
+  const today = todayIso();
+  const list = activities
+    .filter((a) => scope === 'all' || a.date >= today)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Activities</h1>
+          <p>Planned deployments, change windows and other dated work</p>
+        </div>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          <div className="seg-toggle" role="group" aria-label="Show">
+            <button className={scope === 'upcoming' ? 'on' : ''} onClick={() => setScope('upcoming')}>Upcoming</button>
+            <button className={scope === 'all' ? 'on' : ''} onClick={() => setScope('all')}>All</button>
+          </div>
+          <button className="btn" onClick={() => onNewPmo()}>+ New PMO activity</button>
+          <button className="btn primary" onClick={() => onNew()}>+ New activity</button>
+        </div>
+      </div>
+
+      <section className="panel">
+        <div className="panel-body table-wrap" style={{ paddingTop: 8 }}>
+          {list.length === 0 ? <div className="empty">No activities.</div> : (
+            <table>
+              <thead><tr><th>Date</th><th>System</th><th>Activity</th><th>Project</th><th>Notes</th><th /></tr></thead>
+              <tbody>
+                {list.map((a) => {
+                  const linked = projects.find((p) => sameName(p.name, a.project));
+                  return (
+                    <tr key={a.id} className={a.date < today ? 'past' : ''}>
+                      <td className="nowrap"><strong>{fmtDate(a.date)}</strong><div className="muted">{relDay(a.date)}</div></td>
+                      <td className="nowrap">{a.pmo ? <span className="pill mine">PMO</span> : a.system}</td>
+                      <td>{a.title}</td>
+                      <td>{linked
+                        ? <a href="#" onClick={(e) => { e.preventDefault(); onOpenProject(linked.id); }}>{linked.name}</a>
+                        : (a.project || <span className="muted">—</span>)}</td>
+                      <td>{a.notes || <span className="muted">—</span>}</td>
+                      <td className="nowrap">{canEditActivity(a) && <button className="btn small" onClick={() => onEdit(a)}>Edit</button>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+// ============================================================
+//  Project details & forms
+// ============================================================
+
+function ProjectDetails({ project: p, activities, canEdit, canEditActivity, ownerName, onClose, onEdit, onDelete, onAddActivity, onEditActivity }) {
+  const overdue = isOverdue(p);
+  const linked = activities.filter((a) => sameName(a.project, p.name)).sort((a, b) => a.date.localeCompare(b.date));
+  const today = todayIso();
+  return (
+    <Modal onClose={onClose}>
+      <div className="modal-head">
+        <div className="top">
+          <div>
+            <div className="muted">{p.system}</div>
+            <h2>{p.name}</h2>
+          </div>
+          <button className="close-x" onClick={onClose} aria-label="Close">×</button>
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <PriorityPill priority={p.priority} /><StatusPill status={p.status} />{overdue && <OverduePill />}
+        </div>
+      </div>
+      <div className="modal-body">
+        {p.status === 'Pending' && <div className="callout"><strong>Pending</strong> — {p.pendingReason || 'no reason given'}</div>}
+        {p.status === 'Ongoing' && <div className="callout" style={{ background: 'var(--st-ongoing-bg)', color: 'var(--st-ongoing-ink)' }}><strong>Currently ongoing</strong></div>}
+        {overdue && <div className="callout red"><strong>Overdue</strong> — target date was {fmtDate(p.targetDate)}</div>}
+        <dl className="details">
+          <div className="full"><dt>Project (about)</dt><dd>{p.about || '—'}</dd></div>
+          <div><dt>Project manager</dt><dd>{ownerName || 'Unassigned'}</dd></div>
+          <div><dt>Status</dt><dd>{p.status}</dd></div>
+          <div><dt>Priority</dt><dd>{p.priority}</dd></div>
+          <div><dt>Start Date</dt><dd>{fmtDate(p.startDate)}</dd></div>
+          <div><dt>Target Date</dt><dd>{fmtDate(p.targetDate)}</dd></div>
+          <div className="full"><dt>Next Action</dt><dd>{p.nextAction || '—'}</dd></div>
+          <div className="full"><dt>Last Update</dt><dd>{p.lastUpdate || '—'}</dd></div>
+          <div className="full"><dt>Remarks</dt><dd>{p.remarks || '—'}</dd></div>
+          <div className="full"><dt>Last changed</dt><dd className="muted">{fmtDateTime(p.updatedAt)}{p.updatedBy ? ' by ' + p.updatedBy : ''}</dd></div>
+        </dl>
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <strong>Activities</strong>
+            {canEdit && <button className="btn small" onClick={onAddActivity}>+ Add activity</button>}
+          </div>
+          {linked.length === 0 ? <div className="muted">No activities linked to this project.</div> : (
+            <table>
+              <tbody>
+                {linked.map((a) => (
+                  <tr key={a.id} className={(a.date < today ? 'past ' : '') + (canEditActivity(a) ? 'clickable' : '')}
+                      onClick={canEditActivity(a) ? () => onEditActivity(a) : undefined}>
+                    <td className="nowrap">{fmtDate(a.date)}</td>
+                    <td>{a.title}{a.notes && <div className="muted">{a.notes}</div>}</td>
+                    <td className="nowrap muted">{relDay(a.date)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+      <div className="modal-foot">
+        {canEdit && <button className="btn danger" onClick={onDelete}>Delete</button>}
+        <span className="spacer" />
+        <button className="btn" onClick={onClose}>Close</button>
+        {canEdit ? <button className="btn primary" onClick={onEdit}>Edit</button> : <span className="muted">View only: this is {ownerName ? ownerName + "'s" : 'an unassigned'} project</span>}
+      </div>
+    </Modal>
+  );
+}
+
+function SystemsManager({ systems, projects, activities, onAdd, onRemove, onClose }) {
+  const [name, setName] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function run(action) {
+    setBusy(true);
+    setError('');
+    try { await action(); return true; } catch (err) { setError(err.message); return false; } finally { setBusy(false); }
+  }
+
+  async function add(e) {
+    e.preventDefault();
+    if (await run(() => onAdd(name))) setName('');
+  }
+
+  return (
+    <Modal onClose={onClose}>
+      <div className="modal-head">
+        <div className="top"><h2>Manage systems</h2>
+          <button type="button" className="close-x" onClick={onClose} aria-label="Close">×</button></div>
+      </div>
+      <div className="modal-body">
+        <form onSubmit={add} style={{ display: 'flex', gap: 8 }}>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="New system name"
+                 aria-label="New system name" autoFocus style={{ flex: 1 }} />
+          <button type="submit" className="btn primary" disabled={busy || !name.trim()}>Add system</button>
+        </form>
+        {error && <p className="error-text">{error}</p>}
+        <table>
+          <thead><tr><th>System</th><th className="num">Projects</th><th className="num">Activities</th><th /></tr></thead>
+          <tbody>
+            {systems.map((s) => {
+              const np = projects.filter((p) => p.system === s).length;
+              const na = activities.filter((a) => a.system === s).length;
+              const fallback = s === 'Others';
+              const used = np + na > 0;
+              return (
+                <tr key={s}>
+                  <td>{s}{fallback && <span className="muted"> · fallback</span>}</td>
+                  <td className="num">{np}</td>
+                  <td className="num">{na}</td>
+                  <td className="nowrap" style={{ textAlign: 'right' }}>
+                    <button className="btn small danger" disabled={busy || fallback}
+                            title={fallback ? 'Others is the fallback system' : used ? 'Removes the system with its projects and activities' : 'Remove this system'}
+                            onClick={() => {
+                              const msg = used
+                                ? 'Remove "' + s + '" and permanently delete its ' + np + ' project' + (np === 1 ? '' : 's') + ' and ' + na + ' activit' + (na === 1 ? 'y' : 'ies') + '? This cannot be undone.'
+                                : 'Remove the system "' + s + '"?';
+                              if (confirm(msg)) run(() => onRemove(s));
+                            }}>Remove</button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <p className="muted" style={{ margin: 0 }}>Removing a system also deletes all of its projects and activities.</p>
+      </div>
+      <div className="modal-foot">
+        <button className="btn" onClick={onClose}>Done</button>
+      </div>
+    </Modal>
+  );
+}
+
+const EMPTY_PROJECT = {
+  system: '', name: '', about: '', status: 'Ongoing', priority: 'Medium', startDate: '', targetDate: '',
+  pendingReason: '', nextAction: '', lastUpdate: '', remarks: '', owner: '',
+};
+
+function ProjectForm({ initial, meta, isSuper, directory, me, onSave, onCancel }) {
+  const [f, setF] = useState(() => {
+    const base = { ...EMPTY_PROJECT };
+    Object.keys(base).forEach((k) => { if (initial && initial[k] != null) base[k] = initial[k]; });
+    if (isSuper && !(initial && initial.id)) base.owner = me;
+    return base;
+  });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+
+  async function submit(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await onSave({ ...f, startDate: f.startDate || null, targetDate: f.targetDate || null });
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal onClose={onCancel}>
+      <form onSubmit={submit}>
+        <div className="modal-head">
+          <div className="top"><h2>{initial && initial.id ? 'Edit project' : 'New project'}</h2>
+            <button type="button" className="close-x" onClick={onCancel} aria-label="Close">×</button></div>
+        </div>
+        <div className="modal-body">
+          <div className="form-grid">
+            <label className="field full">Project name <span className="req">*</span>
+              <input value={f.name} onChange={set('name')} maxLength={150} required autoFocus />
+            </label>
+            <label className="field">System <span className="req">*</span>
+              <select value={f.system} onChange={set('system')} required>
+                <option value="">Choose…</option>
+                {meta.systems.map((s) => <option key={s}>{s}</option>)}
+              </select>
+            </label>
+            <label className="field">Priority <span className="req">*</span>
+              <select value={f.priority} onChange={set('priority')}>{meta.priorities.map((s) => <option key={s}>{s}</option>)}</select>
+            </label>
+            {isSuper && (
+              <label className="field full">Project manager (owner)
+                <select value={f.owner} onChange={set('owner')}>
+                  {!f.owner && <option value="">Unassigned</option>}
+                  {directory.map((d) => <option key={d.username} value={d.username}>{d.name} ({d.username})</option>)}
+                </select>
+              </label>
+            )}
+            <label className="field full">About the project
+              <textarea value={f.about} onChange={set('about')} maxLength={4000} />
+            </label>
+            <label className="field">Status <span className="req">*</span>
+              <select value={f.status} onChange={set('status')}>{meta.statuses.map((s) => <option key={s}>{s}</option>)}</select>
+            </label>
+            {f.status === 'Pending' ? (
+              <label className="field">Pending reason <span className="req">*</span>
+                <input value={f.pendingReason} onChange={set('pendingReason')} maxLength={1000} required placeholder="Why is it pending?" />
+              </label>
+            ) : <span />}
+            <label className="field">Start date
+              <input type="date" value={f.startDate} onChange={set('startDate')} />
+            </label>
+            <label className="field">Target date
+              <input type="date" value={f.targetDate} onChange={set('targetDate')} min={f.startDate || undefined} />
+            </label>
+            <label className="field full">Next action
+              <input value={f.nextAction} onChange={set('nextAction')} maxLength={1000} />
+            </label>
+            <label className="field full">Last update
+              <textarea value={f.lastUpdate} onChange={set('lastUpdate')} maxLength={2000} placeholder="Latest progress" />
+            </label>
+            <label className="field full">Remarks
+              <textarea value={f.remarks} onChange={set('remarks')} maxLength={4000} />
+            </label>
+          </div>
+          {error && <p className="error-text">{error}</p>}
+        </div>
+        <div className="modal-foot">
+          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+          <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ActivityForm({ initial, preset, meta, projects, onSave, onDelete, onCancel }) {
+  const editing = !!(initial && initial.id);
+  const [f, setF] = useState(() => ({
+    date: (initial && initial.date) || '',
+    system: (initial && initial.system) || (preset && preset.system) || '',
+    title: (initial && initial.title) || '',
+    project: (initial && initial.project) || (preset && preset.project) || '',
+    notes: (initial && initial.notes) || '',
+  }));
+  const pmo = initial && initial.id ? !!initial.pmo : !!(preset && preset.pmo);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+
+  function pickProject(e) {
+    const name = e.target.value;
+    const p = projects.find((x) => x.name === name);
+    setF({ ...f, project: name, system: p ? p.system : f.system });
+  }
+
+  async function run(action) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  const projectNames = [...new Set(projects.map((p) => p.name))].sort((a, b) => a.localeCompare(b));
+
+  return (
+    <Modal onClose={onCancel}>
+      <form onSubmit={(e) => { e.preventDefault(); run(() => onSave(pmo ? { ...f, system: '', project: '', pmo: true } : { ...f, pmo: false })); }}>
+        <div className="modal-head">
+          <div className="top"><h2>{(editing ? 'Edit ' : 'New ') + (pmo ? 'PMO activity' : 'activity')}</h2>
+            <button type="button" className="close-x" onClick={onCancel} aria-label="Close">×</button></div>
+        </div>
+        <div className="modal-body">
+          <div className="form-grid">
+            <label className="field full">Activity <span className="req">*</span>
+              <input value={f.title} onChange={set('title')} maxLength={200} required autoFocus placeholder={pmo ? 'e.g. Weekly PMO review' : 'e.g. VA fix deployment'} />
+            </label>
+            <label className="field">Date <span className="req">*</span>
+              <input type="date" value={f.date} onChange={set('date')} required />
+            </label>
+            {!pmo && (
+              <>
+                <label className="field">System <span className="req">*</span>
+                  <select value={f.system} onChange={set('system')} required>
+                    <option value="">Choose…</option>
+                    {meta.systems.map((s) => <option key={s}>{s}</option>)}
+                  </select>
+                </label>
+                <label className="field full">Linked project
+                  <select value={f.project} onChange={pickProject}>
+                    <option value="">— none —</option>
+                    {f.project && !projectNames.includes(f.project) && <option value={f.project}>{f.project}</option>}
+                    {projectNames.map((n) => <option key={n}>{n}</option>)}
+                  </select>
+                </label>
+              </>
+            )}
+            <label className="field full">Notes
+              <textarea value={f.notes} onChange={set('notes')} maxLength={2000} />
+            </label>
+          </div>
+          {error && <p className="error-text">{error}</p>}
+        </div>
+        <div className="modal-foot">
+          {editing && <button type="button" className="btn danger" disabled={busy}
+                              onClick={() => { if (confirm('Delete this activity?')) run(onDelete); }}>Delete</button>}
+          <span className="spacer" />
+          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+          <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+
+// ============================================================
+//  Users (super user) and change password
+// ============================================================
+
+const ROLE_LABEL = { SUPER_USER: 'Super user', NORMAL: 'Normal user' };
+
+function UsersView({ call, me, onChanged, showToast }) {
+  const [list, setList] = useState(null);
+  const [form, setForm] = useState({ username: '', name: '', role: 'NORMAL', password: '' });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+
+  const load = useCallback(async () => {
+    try { setList(await call('api/users')); } catch (e) { showToast(e.message, true); }
+  }, [call, showToast]);
+  useEffect(() => { load(); }, [load]);
+
+  async function run(fn, okText) {
+    setBusy(true); setError('');
+    try { await fn(); await load(); onChanged(); if (okText) showToast(okText); return true; }
+    catch (e) { setError(e.message); return false; }
+    finally { setBusy(false); }
+  }
+
+  async function add(e) {
+    e.preventDefault();
+    const ok = await run(() => call('api/users', { method: 'POST', body: form }), 'Login created for ' + form.name);
+    if (ok) setForm({ username: '', name: '', role: 'NORMAL', password: '' });
+  }
+  const patch = (u, body, text) => run(() => call('api/users/' + encodeURIComponent(u.username), { method: 'PUT', body }), text);
+  function resetPassword(u) {
+    const pw = prompt('New password for ' + u.name + ' (at least 6 characters):');
+    if (pw) patch(u, { password: pw }, 'Password reset for ' + u.name);
+  }
+  function remove(u) {
+    if (confirm('Delete the login for ' + u.name + '?')) run(() => call('api/users/' + encodeURIComponent(u.username), { method: 'DELETE' }), 'Login deleted');
+  }
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Users</h1>
+          <p>Add project managers and give them a login. Super users can see and edit everything; normal users can edit only their own projects.</p>
+        </div>
+      </div>
+
+      <section className="panel">
+        <div className="panel-body">
+          <h2 style={{ margin: '0 0 10px', fontSize: 16 }}>Add a user</h2>
+          <form onSubmit={add} className="user-form">
+            <label className="field">Full name <input value={form.name} onChange={set('name')} required maxLength={60} placeholder="e.g. Nimal Perera" /></label>
+            <label className="field">Username <input value={form.username} onChange={set('username')} required maxLength={30} placeholder="e.g. nimal" autoComplete="off" /></label>
+            <label className="field">Access level
+              <select value={form.role} onChange={set('role')}>
+                <option value="NORMAL">Normal user (own projects only)</option>
+                <option value="SUPER_USER">Super user (full access)</option>
+              </select>
+            </label>
+            <label className="field">Temporary password <input type="text" value={form.password} onChange={set('password')} required minLength={6} autoComplete="off" /></label>
+            <button className="btn primary" type="submit" disabled={busy}>Create login</button>
+          </form>
+          {error && <p className="error-text">{error}</p>}
+        </div>
+      </section>
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-body table-wrap" style={{ paddingTop: 8 }}>
+          {!list ? <div className="loading">Loading…</div> : (
+            <table>
+              <thead><tr><th>Name</th><th>Username</th><th>Access</th><th>Status</th><th /></tr></thead>
+              <tbody>
+                {list.map((u) => {
+                  const self = u.username === me;
+                  return (
+                    <tr key={u.username} className={u.active ? '' : 'past'}>
+                      <td><strong>{u.name}</strong>{self && <span className="muted"> (you)</span>}</td>
+                      <td>{u.username}</td>
+                      <td>
+                        <select value={u.role} disabled={busy || self} onChange={(e) => patch(u, { role: e.target.value }, 'Access updated')}>
+                          <option value="NORMAL">{ROLE_LABEL.NORMAL}</option>
+                          <option value="SUPER_USER">{ROLE_LABEL.SUPER_USER}</option>
+                        </select>
+                      </td>
+                      <td>{u.active ? 'Active' : 'Disabled'}</td>
+                      <td className="nowrap" style={{ textAlign: 'right', display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                        <button className="btn small" disabled={busy} onClick={() => resetPassword(u)}>Reset password</button>
+                        <button className="btn small" disabled={busy || self} onClick={() => patch(u, { active: !u.active }, u.active ? 'Login disabled' : 'Login enabled')}>{u.active ? 'Disable' : 'Enable'}</button>
+                        <button className="btn small danger" disabled={busy || self} onClick={() => remove(u)}>Delete</button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+function PasswordForm({ call, onClose, showToast }) {
+  const [f, setF] = useState({ currentPassword: '', newPassword: '' });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(e) {
+    e.preventDefault(); setBusy(true); setError('');
+    try { await call('api/auth/password', { method: 'POST', body: f }); showToast('Password changed'); onClose(); }
+    catch (err) { setError(err.message); setBusy(false); }
+  }
+  return (
+    <Modal onClose={onClose}>
+      <form onSubmit={submit}>
+        <div className="modal-head"><div className="top"><h2>Change my password</h2>
+          <button type="button" className="close-x" onClick={onClose} aria-label="Close">×</button></div></div>
+        <div className="modal-body">
+          <label className="field">Current password <input type="password" value={f.currentPassword} onChange={(e) => setF({ ...f, currentPassword: e.target.value })} required autoFocus /></label>
+          <label className="field">New password (at least 6 characters) <input type="password" value={f.newPassword} onChange={(e) => setF({ ...f, newPassword: e.target.value })} required minLength={6} /></label>
+          {error && <p className="error-text">{error}</p>}
+        </div>
+        <div className="modal-foot">
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn primary" disabled={busy}>Change password</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ============================================================
+//  App shell
+// ============================================================
+
+const TABS = [['dashboard', 'Dashboard'], ['projects', 'Projects'], ['activities', 'Activities']];
+const TAB_ICONS = {
+  dashboard: <><rect x="3" y="3" width="7" height="9" rx="2" /><rect x="14" y="3" width="7" height="5" rx="2" /><rect x="14" y="12" width="7" height="9" rx="2" /><rect x="3" y="16" width="7" height="5" rx="2" /></>,
+  projects: <><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></>,
+  activities: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M8 3v4M16 3v4M3 10h18" /></>,
+  users: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.2a6.5 6.5 0 0 1 3.5 5.8" /></>,
+};
+const NO_FILTERS = { q: '', system: '', status: '', priority: '', owner: '' };
+
+function Main({ auth, onLogout }) {
+  const isSuper = auth.role === 'SUPER_USER';
+  const me = auth.username;
+  const [directory, setDirectory] = useState([]);
+  const [meta, setMeta] = useState(null);
+  const [projects, setProjects] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [tab, setTabState] = useState(() => loadSession(TAB_KEY) || 'dashboard');
+  const [filters, setFilters] = useState(NO_FILTERS);
+  // modal: {kind:'project', id} | {kind:'projectForm', project} | {kind:'activityForm', activity, preset, back}
+  const [modal, setModal] = useState(null);
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+
+  const setTab = (t) => { setTabState(t); saveSession(TAB_KEY, t); };
+  const nameOf = (u) => { const d = directory.find((x) => x.username === u); return d ? d.name : (u || ''); };
+  const canEdit = (p) => isSuper || p.owner === me;
+  const canEditActivity = (a) => isSuper || a.createdBy === me
+    || projects.some((p) => p.owner === me && sameName(p.name, a.project));
+
+  const showToast = useCallback((text, error) => {
+    clearTimeout(toastTimer.current);
+    setToast({ text, error });
+    toastTimer.current = setTimeout(() => setToast(null), error ? 6000 : 2500);
+  }, []);
+
+  const call = useCallback((path, opts = {}) =>
+    api(path, { ...opts, token: auth.token }).catch((e) => {
+      if (e.status === 401) onLogout();
+      throw e;
+    }), [auth.token, onLogout]);
+
+  const reload = useCallback(async () => {
+    try {
+      const [m, p, a, d] = await Promise.all([call('api/meta'), call('api/projects'), call('api/activities'), call('api/directory')]);
+      setMeta(m); setProjects(p); setActivities(a); setDirectory(d);
+    } catch (e) {
+      if (e.status !== 401) showToast(e.message, true);
+    }
+  }, [call, showToast]);
+
+  // Load now, then pick up edits made by others or directly in Excel.
+  useEffect(() => {
+    reload();
+    const timer = setInterval(reload, 60000);
+    const onVisible = () => { if (document.visibilityState === 'visible') reload(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [reload]);
+
+  const close = useCallback(() => setModal(null), []);
+  const openProject = useCallback((id) => setModal({ kind: 'project', id }), []);
+
+  async function saveProject(form, id) {
+    const saved = await call(id ? 'api/projects/' + encodeURIComponent(id) : 'api/projects',
+      { method: id ? 'PUT' : 'POST', body: form });
+    await reload();
+    setModal({ kind: 'project', id: saved.id });
+    showToast(id ? 'Project updated' : 'Project added');
+  }
+
+  async function deleteProject(p) {
+    if (!confirm('Delete "' + p.name + '"? Its activities are kept but unlinked.')) return;
+    try {
+      await call('api/projects/' + encodeURIComponent(p.id), { method: 'DELETE' });
+      setModal(null);
+      await reload();
+      showToast('Project deleted');
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
+  async function saveActivity(form, id, back) {
+    await call(id ? 'api/activities/' + encodeURIComponent(id) : 'api/activities',
+      { method: id ? 'PUT' : 'POST', body: form });
+    await reload();
+    setModal(back || null);
+    showToast(id ? 'Activity updated' : 'Activity added');
+  }
+
+  async function deleteActivity(id, back) {
+    await call('api/activities/' + encodeURIComponent(id), { method: 'DELETE' });
+    await reload();
+    setModal(back || null);
+    showToast('Activity deleted');
+  }
+
+  async function addSystem(name) {
+    await call('api/systems', { method: 'POST', body: { name } });
+    await reload();
+    showToast('System added');
+  }
+
+  async function removeSystem(name) {
+    await call('api/systems?name=' + encodeURIComponent(name), { method: 'DELETE' });
+    // a filter on the removed system would show nothing
+    setFilters((f) => (f.system === name ? { ...f, system: '' } : f));
+    await reload();
+    showToast('System removed');
+  }
+
+  let modalView = null;
+  if (modal && modal.kind === 'systems' && isSuper && meta) {
+    modalView = (
+      <SystemsManager systems={meta.systems} projects={projects} activities={activities}
+        onAdd={addSystem} onRemove={removeSystem} onClose={close} />
+    );
+  } else if (modal && modal.kind === 'project') {
+    const p = projects.find((x) => x.id === modal.id);
+    if (p) {
+      const back = { kind: 'project', id: p.id };
+      modalView = (
+        <ProjectDetails project={p} activities={activities} canEdit={canEdit(p)} canEditActivity={canEditActivity}
+          ownerName={nameOf(p.owner)} onClose={close}
+          onEdit={() => setModal({ kind: 'projectForm', project: p })}
+          onDelete={() => deleteProject(p)}
+          onAddActivity={() => setModal({ kind: 'activityForm', preset: { system: p.system, project: p.name }, back })}
+          onEditActivity={(a) => setModal({ kind: 'activityForm', activity: a, back })} />
+      );
+    }
+  } else if (modal && modal.kind === 'projectForm' && (!modal.project || canEdit(modal.project))) {
+    const p = modal.project;
+    modalView = (
+      <ProjectForm initial={p} meta={meta} isSuper={isSuper} directory={directory} me={me}
+        onSave={(form) => saveProject(form, p && p.id)}
+        onCancel={() => setModal(p ? { kind: 'project', id: p.id } : null)} />
+    );
+  } else if (modal && modal.kind === 'passwordForm') {
+    modalView = <PasswordForm call={call} onClose={close} showToast={showToast} />;
+  } else if (modal && modal.kind === 'activityForm') {
+    const a = modal.activity;
+    modalView = (
+      <ActivityForm initial={a} preset={modal.preset} meta={meta} projects={projects}
+        onSave={(form) => saveActivity(form, a && a.id, modal.back)}
+        onDelete={() => deleteActivity(a.id, modal.back)}
+        onCancel={() => setModal(modal.back || null)} />
+    );
+  }
+
+  return (
+    <>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand"><span className="brand-mark">PM</span>PM Dashboard</div>
+          <nav className="tabs">
+            {(isSuper ? [...TABS, ['users', 'Users']] : TABS).map(([key, label]) => (
+              <button key={key} className={'tab' + (tab === key ? ' active' : '')} onClick={() => setTab(key)}>
+                <svg viewBox="0 0 24 24" aria-hidden="true">{TAB_ICONS[key]}</svg>{label}
+              </button>
+            ))}
+          </nav>
+          <div className="userbox">
+            <span className="who" title={auth.username}>{auth.name || auth.username}</span>
+            <span className={'role-badge' + (isSuper ? ' editor' : '')}>{isSuper ? 'Super user' : 'PM'}</span>
+            <button className="btn small ghost" onClick={() => setModal({ kind: 'passwordForm' })}>Password</button>
+            <button className="btn small" onClick={onLogout}>Log out</button>
+          </div>
+        </div>
+      </header>
+
+      <main>
+        {!meta ? <div className="loading">Loading…</div>
+          : tab === 'dashboard' ? (
+            <Dashboard projects={projects} activities={activities} systems={meta.systems}
+              canEditActivity={canEditActivity}
+              onNewPmo={() => setModal({ kind: 'activityForm', preset: { pmo: true } })}
+              onEditActivity={(a) => setModal({ kind: 'activityForm', activity: a })}
+              onOpenProject={openProject}
+              onOpenSystem={(s) => { setFilters({ ...NO_FILTERS, system: s }); setTab('projects'); }} />
+          ) : tab === 'projects' ? (
+            <ProjectsBoard projects={projects} meta={meta} filters={filters} setFilters={setFilters}
+              isSuper={isSuper} me={me} nameOf={nameOf} directory={directory} onOpen={openProject} onNew={() => setModal({ kind: 'projectForm', project: null })}
+              onManageSystems={() => setModal({ kind: 'systems' })} />
+          ) : tab === 'users' && isSuper ? (
+            <UsersView call={call} me={me} onChanged={reload} showToast={showToast} />
+          ) : (
+            <ActivitiesView activities={activities} projects={projects} canEditActivity={canEditActivity}
+              onOpenProject={openProject}
+              onEdit={(a) => setModal({ kind: 'activityForm', activity: a })}
+              onNew={() => setModal({ kind: 'activityForm' })}
+              onNewPmo={() => setModal({ kind: 'activityForm', preset: { pmo: true } })} />
+          )}
+      </main>
+
+      {modalView}
+      {toast && <div className={'toast' + (toast.error ? ' error' : '')} role="status">{toast.text}</div>}
+    </>
+  );
+}
+
+function App() {
+  // TEMP-NO-LOGIN: fake admin session so the login screen is skipped. Restore the commented line to re-enable login.
+  const [auth, setAuth] = useState({ token: 'temp', username: 'admin', name: 'Admin', role: 'SUPER_USER' });
+  // const [auth, setAuth] = useState(() => loadSession(AUTH_KEY));
+  const logout = useCallback(() => { saveSession(AUTH_KEY, null); setAuth(null); }, []);
+  const login = useCallback((a) => { saveSession(AUTH_KEY, a); setAuth(a); }, []);
+  return auth ? <Main auth={auth} onLogout={logout} /> : <Login onLogin={login} />;
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
